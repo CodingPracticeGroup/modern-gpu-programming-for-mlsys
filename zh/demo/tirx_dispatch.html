@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TIRx: Scope, Layout, Dispatch</title>
+<link rel="stylesheet" href="../viz-base.css">
+<script src="../viz-base.js"></script>
+<style>
+  body { max-width: 980px; margin: 0 auto; }
+  .knobs { display:flex; gap:10px; justify-content:center; margin-bottom:12px; flex-wrap:wrap; }
+  .knob { padding:7px 16px; border:2px solid; border-radius:8px; background:#fff; cursor:pointer;
+          font-size:13px; font-weight:700; transition:all .12s; }
+  .knob[data-k="scope"]    { border-color:#5b9bd5; color:#2a6aa0; }
+  .knob[data-k="layout"]   { border-color:#ed9a3c; color:#b46a14; }
+  .knob[data-k="dispatch"] { border-color:#45b5a5; color:#2f8076; }
+  .knob.on[data-k="scope"]    { background:#5b9bd5; color:#fff; }
+  .knob.on[data-k="layout"]   { background:#ed9a3c; color:#fff; }
+  .knob.on[data-k="dispatch"] { background:#45b5a5; color:#fff; }
+
+  .code { background:#0f172a; border-radius:10px; padding:14px 16px; overflow-x:auto;
+          font-family:'SF Mono','Fira Code',monospace; font-size:12.5px; line-height:1.55; }
+  .ln { white-space:pre; color:#cbd5e1; border-radius:4px; padding:0 6px; margin:0 -6px;
+        transition:background .12s, opacity .12s; }
+  /* Python syntax highlighting (on the dark code background) */
+  .ln .cm  { color:#64748b; font-style:italic; }   /* comment */
+  .ln .kw  { color:#c792ea; }                       /* keyword */
+  .ln .st  { color:#c3e88d; }                       /* string */
+  .ln .dec { color:#82aaff; }                       /* decorator */
+  .ln .nu  { color:#f78c6c; }                       /* number */
+  /* when a design element is active, spotlight its lines, dim the rest */
+  .code.k-scope    .ln:not([data-k="scope"]),
+  .code.k-layout   .ln:not([data-k="layout"]),
+  .code.k-dispatch .ln:not([data-k="dispatch"]) { opacity:.30; }
+  .code.k-scope    .ln[data-k="scope"]    { background:rgba(91,155,213,.30); }
+  .code.k-layout   .ln[data-k="layout"]   { background:rgba(237,154,60,.30); }
+  .code.k-dispatch .ln[data-k="dispatch"] { background:rgba(69,181,165,.32); }
+
+  .expl { max-width:920px; margin:14px auto 0; border:1px solid var(--border); border-radius:10px;
+          background:var(--surface); padding:12px 16px; min-height:74px; font-size:13px; line-height:1.6; }
+  .expl b { color:var(--text); }
+  .expl code { font-family:'SF Mono','Fira Code',monospace; font-size:11.5px; background:#f1f5f9;
+               padding:1px 5px; border-radius:3px; }
+</style>
+</head>
+<body>
+<h1>TIRx: Scope, Layout, Dispatch</h1>
+<div class="sub">click a design element to see the lines of the single-MMA GEMM it controls</div>
+
+<div class="knobs">
+  <button class="knob" data-k="scope">Scope</button>
+  <button class="knob" data-k="layout">Layout</button>
+  <button class="knob" data-k="dispatch">Dispatch</button>
+</div>
+
+<div class="code" id="code"></div>
+<div class="expl" id="expl"></div>
+
+<script>
+(function () {
+  // [code text, element|null]; a "##" in the text marks the trailing comment.
+  var LINES = [
+    ["from tvm_tirx.script import tirx as T", null],
+    ["from tvm_tirx.tirx.layout import TileLayout, S", null],
+    ["from tvm_tirx.backend.cuda.axis import TLane, TCol, tid_in_wg", null],
+    ["from tvm_tirx.backend.cuda.layout import mma_shared_layout, SwizzleMode", null],
+    ["", null],
+    ["A_layout = mma_shared_layout(a_type, SwizzleMode.SWIZZLE_128B_ATOM, (BLK_M, BLK_K))", "layout"],
+    ["B_layout = mma_shared_layout(b_type, SwizzleMode.SWIZZLE_128B_ATOM, (BLK_N, BLK_K))", "layout"],
+    ["", null],
+    ["@T.function", null],
+    ["def kernel(A: T.Tensor((M, K), a_type), B: T.Tensor((N, K), b_type),", null],
+    ["           D: T.Tensor((M, N), d_type)):", null],
+    ["    T.device_entry(launch=T.cuda.LaunchConfig(grid=(1, 1), block=128))", "scope"],
+    ["    warp_id = T.cuda.warp_in_warpgroup()  ## thread/lane id (not scope)", null],
+    ["    lane_id = T.cuda.lane_id()", null],
+    ["", null],
+    ["    Asmem = pool.alloc((BLK_M, BLK_K), a_type, layout=A_layout, align=1024)", "layout"],
+    ["    Bsmem = pool.alloc((BLK_N, BLK_K), b_type, layout=B_layout, align=1024)", "layout"],
+    ["    tmem = T.cuda.decl_tmem(tmem_addr[0], ty_args=[T.Tensor(", "layout"],
+    ["        (128, 512), \"float32\", scope=\"tmem\",", "layout"],
+    ["        layout=TileLayout(S[(128, 512) : (1@TLane, 1@TCol)]))])", "layout"],
+    ["", null],
+    ["    for col in T.serial(BLK_K):", "scope"],
+    ["        row = warp_id * 32 + lane_id", "scope"],
+    ["        Asmem[row, col] = A[m_st + row, col]", "scope"],
+    ["        Bsmem[row, col] = B[n_st + row, col]", "scope"],
+    ["    T.ptx.fence.proxy.async_.shared__cta()", null],
+    ["    T.cuda.cta_sync()", null],
+    ["", null],
+    ["    if warp_id == 0:                     ## one elected thread", "scope"],
+    ["        if T.cuda.elect_sync():         ## issues the MMA", "scope"],
+    ["            T.cuda.tile.apply(", null],
+    ["                T.ptx[\"tcgen05.mma.cta_group::1.kind::f16\"],", "dispatch"],
+    ["                tmem.sub[:, :BLK_N].rearrange(\"(mr m) (nr n) -> mr nr m n\", m=128, n=128),", "layout"],
+    ["                Asmem.rearrange(\"(mr m) (kr k) -> mr kr m k\", m=128, k=16),", "layout"],
+    ["                Bsmem.rearrange(\"(nr n) (kr k) -> nr kr n k\", n=128, k=16),", "layout"],
+    ["                instruction_shape=(128, 128, 16), accum=False)", null],
+    ["            T.ptx.tcgen05.commit.cta_group__1.mbarrier__arrive__one.shared__cluster.b64(", null],
+    ["                mma_bar.ptr_to([0]))", null],
+    ["    T.cuda.mbarrier_wait(mma_bar.ptr_to([0]), phase_mma)", null],
+    ["", null],
+    ["    T.ptx.tcgen05.fence__after_thread_sync()", null],
+    ["    T.cuda.tile.apply(", null],
+    ["        T.ptx[\"tcgen05.ld.sync.aligned.32x32b.x128.b32\"],", "dispatch"],
+    ["        Dreg_wg.view(4, 32, 128), tmem.sub[:, :BLK_N].view(4, 32, 128),", "layout"],
+    ["        scope=\"warpgroup\")              ## warpgroup reads TMEM", "scope"],
+    ["    T.ptx.tcgen05.wait__ld.sync.aligned()", null],
+    ["    for col in T.unroll(BLK_N):", null],
+    ["        Dreg_f16[col] = T.float16(Dreg[col])", null],
+    ["        D[m_thr, n_st + col] = Dreg_f16[col]", null]
+  ];
+  var EXPL = {
+    scope: "<b>Scope — which threads run each operation.</b> CTA threads load A and B through scalar tensor accesses, one elected thread issues MMA, and <code>scope=\"warpgroup\"</code> makes all 128 threads participate in TMEM readback.",
+    layout: "<b>Layout — where each tile lives.</b> A and B use swizzled SMEM layouts; the accumulator uses <code>TLane</code>/<code>TCol</code> in TMEM. Each tile instruction receives explicit canonical operand views.",
+    dispatch: "<b>Dispatch — which hardware instruction runs.</b> <code>T.cuda.tile.apply</code> takes an explicit PTX opcode, such as <code>tcgen05.mma.cta_group::1.kind::f16</code>, and validates the scope and operand views before expanding it.",
+    none: "Click <b>Scope</b>, <b>Layout</b>, or <b>Dispatch</b> to highlight the corresponding key statements. The excerpt omits allocation and barrier setup shown in the complete kernel."
+  };
+
+  // --- tiny Python highlighter (keywords / strings / decorators / numbers) ---
+  var KW = {"from":1,"import":1,"def":1,"return":1,"if":1,"elif":1,"else":1,"for":1,"while":1,
+            "as":1,"with":1,"None":1,"True":1,"False":1,"and":1,"or":1,"not":1,"in":1,"is":1,
+            "class":1,"pass":1,"lambda":1,"yield":1};
+  function esc(s) { return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+  function hl(s) {
+    var o = '', i = 0, n = s.length;
+    while (i < n) {
+      var c = s[i], j;
+      if (c === '"' || c === "'") {                                  // string
+        j = i + 1; while (j < n && s[j] !== c) j++;
+        o += '<span class="st">' + esc(s.slice(i, Math.min(j + 1, n))) + '</span>'; i = j + 1; continue;
+      }
+      if (c === '@' && /^\s*$/.test(s.slice(0, i))) {                // line-initial decorator only
+        j = i + 1; while (j < n && /[\w.]/.test(s[j])) j++;
+        o += '<span class="dec">' + esc(s.slice(i, j)) + '</span>'; i = j; continue;
+      }
+      if (/[A-Za-z_]/.test(c)) {                                     // identifier / keyword
+        j = i; while (j < n && /\w/.test(s[j])) j++;
+        var w = s.slice(i, j);
+        o += KW[w] ? '<span class="kw">' + w + '</span>' : esc(w); i = j; continue;
+      }
+      if (/[0-9]/.test(c)) {                                         // number
+        j = i; while (j < n && /[0-9]/.test(s[j])) j++;
+        o += '<span class="nu">' + s.slice(i, j) + '</span>'; i = j; continue;
+      }
+      o += esc(c); i++;
+    }
+    return o;
+  }
+
+  var code = document.getElementById('code'), expl = document.getElementById('expl');
+  LINES.forEach(function (L) {
+    var d = document.createElement('div'); d.className = 'ln';
+    if (L[1]) d.dataset.k = L[1];
+    var parts = L[0].split('##');
+    d.innerHTML = hl(parts[0]);
+    if (parts[1]) { var c = document.createElement('span'); c.className = 'cm'; c.textContent = '# ' + parts[1].trim(); d.appendChild(c); }
+    code.appendChild(d);
+  });
+  expl.innerHTML = EXPL.none;
+
+  var active = null;
+  document.querySelectorAll('.knob').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var k = b.dataset.k;
+      code.classList.remove('k-scope', 'k-layout', 'k-dispatch');
+      document.querySelectorAll('.knob').forEach(function (x) { x.classList.remove('on'); });
+      if (active === k) { active = null; expl.innerHTML = EXPL.none; return; }   // toggle off
+      active = k; b.classList.add('on'); code.classList.add('k-' + k); expl.innerHTML = EXPL[k];
+    });
+  });
+})();
+</script>
+</body>
+</html>
